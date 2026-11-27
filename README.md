@@ -2,12 +2,13 @@
 
 **English** | [Español](README.es.md)
 
-## New Epic Update :D!
+## Another New Epic Update :D!
 
-**PESZzzz Modly hunyuan3d-2.1 v1.1.1 is here!**
-Wait, wait, wait. Modly got an update, and nobody told me that my extension is broken?
+**PESZzzz Modly hunyuan3d-2.1 v1.2 is here!**
 
-Well, now it's patched
+The decoding process was too slow on the CPU. Now it can use your GPU depending on your PC, and it's way faster :D
+
+Please let me know if you run into any crashes or issues. PLEASE. I don't have an AMD GPU, so I tried to simulate it on my machine, meaning it might still explode
 
 See **all** the changes here: [CHANGELOG.md](CHANGELOG.md)
 
