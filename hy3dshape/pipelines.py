@@ -38,7 +38,42 @@
 #  10. BF16 auto-detection: uses Brain Float 16 on modern CPUs when safe
 #  11. Inference step reduction: defaults to 20 steps for CPU (vs 50)
 #  12. Memory-mapped Safetensors: avoids RAM duplication during model load
+#      (only for .safetensors files.  The .ckpt used by Hunyuan3D 2.1 is read
+#      with a plain torch.load unless you set HY3D_MMAP=1 - see from_single_file)
 #  13. Post-generation cleanup: aggressively releases pipeline references
+#  14. STRATEGY BY VRAM (choose_strategy): any GPU with >= 8 GB of VRAM now runs
+#      the whole pipeline on the GPU, whatever its brand or OS.  Before, every
+#      "AMD"/"Radeon" GPU on Windows was forced into HYBRID (VAE on the CPU)
+#      even with 16 GB, which made Radeon RX 9070 XT users wait hours in
+#      "[CPU EXPORT]" (GitHub issue #1).
+#  15. The CPU mesh export always runs in float32 (half precision is extremely
+#      slow on a CPU).
+#  16. GPU mesh export with AUTOMATIC CPU FALLBACK: if the GPU fails (out of
+#      memory, unsupported operator...) the log says why and the job finishes
+#      on the CPU instead of crashing or hanging.
+#  17. Heartbeat in the log every 30 s during long CPU exports, with the
+#      percentage of the grid already decoded.
+#  18. Memory measurement ([MEM] lines in the log) and an OPT-IN low-peak
+#      loader for the big DiT network.
+#  19. Chunk sizes are chosen from the strategy instead of one fixed number.
+#
+# Environment variables (all optional):
+#   HY3D_STRATEGY=gpu|hybrid|cpu   force a strategy
+#   HY3D_MIN_VRAM_GB=8             VRAM needed to pick "gpu"
+#   HY3D_CHUNKS=4000               force num_chunks for the mesh export
+#   HY3D_CPU_THREADS=8             threads used for CPU work
+#   HY3D_DISABLE_COMPILE=1         (torch.compile is already off on Windows)
+#   HY3D_MMAP=1                    read the .ckpt with mmap (opt-in)
+#   HY3D_LOW_PEAK_LOAD=1           low-peak DiT loading (opt-in, experimental)
+#   HY3D_KV_CACHE=1                reuse K/V while decoding (opt-in, in model.py)
+#
+# TESTING STATUS (please read before trusting it):
+#   - CPU-only path: run on a real Windows PC (Ryzen 5, 16 GB RAM, no GPU),
+#     it generated a mesh.
+#   - GPU path on AMD (strategy "gpu", GPU export, GPU->CPU fallback): NOT
+#     tested on real AMD hardware yet.  The logic was only checked with
+#     simulated objects.
+#   - HY3D_LOW_PEAK_LOAD and HY3D_KV_CACHE are experimental and OFF by default.
 #
 # Inspired by Alefk1708's excellent NVIDIA low-VRAM work:
 #   https://github.com/Alefk1708/modly-hunyuan3d-21-lowvram
@@ -54,6 +89,7 @@ import importlib
 import inspect
 import os
 import sys
+import threading
 import time
 import warnings
 from typing import List, Optional, Union
@@ -70,6 +106,38 @@ from tqdm import tqdm
 from .models.autoencoders import ShapeVAE
 from .models.autoencoders import SurfaceExtractors
 from .utils import logger, synchronize_timer, smart_load_model
+
+
+# =============================================================================
+# [COMMUNITY] Strategy selection (small pure function, easy to test)
+# =============================================================================
+# This is the ONLY place that decides between "gpu", "hybrid" and "cpu".
+#
+#   no GPU visible to PyTorch ................ "cpu"
+#   forced (HY3D_STRATEGY or argument) ....... what you asked for
+#   CUDA/ROCm device with >= 8 GB VRAM ....... "gpu"
+#   CUDA/ROCm device with < 8 GB VRAM ........ "hybrid"
+#   anything else (e.g. Apple MPS) ........... "hybrid" (memory is shared)
+#
+# History: before, any GPU whose name contained "AMD" or "Radeon" on Windows
+# was forced into "hybrid" no matter how much VRAM it had.  The report in
+# GitHub issue #1 (RX 9070 XT, 16 GB) showed that some Windows builds of
+# PyTorch DO see AMD GPUs (the user's log had chunks=2000, which the extension
+# only uses when torch.cuda.is_available() is True) and then the VAE ended up
+# on the CPU, in float16, for hours.  Now only the VRAM reported by PyTorch
+# matters.  Returns (strategy, reason) so the log can say WHY.
+# =============================================================================
+def choose_strategy(device_type, vram_gb, forced=None, min_vram_gb=8.0):
+    """Return (strategy, reason). strategy is one of "gpu", "hybrid", "cpu"."""
+    if device_type == "cpu":
+        return "cpu", "no GPU visible to PyTorch"
+    if forced in ("gpu", "hybrid", "cpu"):
+        return forced, "forced by HY3D_STRATEGY / argument"
+    if device_type == "cuda" and vram_gb >= min_vram_gb:
+        return "gpu", f"{vram_gb:.1f} GB VRAM >= {min_vram_gb:.1f} GB"
+    if device_type == "cuda":
+        return "hybrid", f"{vram_gb:.1f} GB VRAM < {min_vram_gb:.1f} GB"
+    return "hybrid", f"{device_type} uses shared memory"
 
 
 # =============================================================================
@@ -98,12 +166,17 @@ from .utils import logger, synchronize_timer, smart_load_model
 #
 # Why this matters for AMD users on Windows
 # -----------------------------------------
-# Official PyTorch does NOT support ROCm on Windows.  That means most AMD
-# GPUs on Windows are invisible to PyTorch and the pipeline would normally
-# fall back to CPU-only.  With the Hybrid strategy, if you manage to install
-# a custom ROCm build (or if PyTorch ever adds support), the manager will
-# detect the AMD GPU, see it has limited VRAM, and automatically use the
-# GPU for diffusion while keeping the RAM-hungry mesh extraction on the CPU.
+# Many AMD GPUs on Windows are invisible to PyTorch, and then the pipeline
+# runs "cpu".  But some Windows builds of PyTorch (for example ROCm builds)
+# DO expose the card through torch.cuda.  When that happens the manager now
+# looks only at the VRAM: 8 GB or more -> "gpu"; less -> "hybrid" (diffusion
+# on the GPU, RAM-hungry mesh extraction on the CPU).  Integrated GPUs that
+# PyTorch cannot see simply end up in "cpu".
+#
+# You can always override it:  HY3D_STRATEGY=gpu|hybrid|cpu
+#                              HY3D_MIN_VRAM_GB=8
+# The decision and its reason are printed in the log as
+#   [SmartDevice] ... Strategy: GPU (16.0 GB VRAM >= 8.0 GB) ...
 # =============================================================================
 class SmartDeviceManager:
     """
@@ -159,26 +232,30 @@ class SmartDeviceManager:
                 self.vram_gb = 8.0
 
         # ------------------------------------------------------------------
-        # Step 3 – Pick strategy if the user did not force one
+        # Step 3 - Pick strategy (by VRAM only, see choose_strategy)
         # ------------------------------------------------------------------
-        if self.strategy is None:
-            if self.device.type == "cpu":
-                self.strategy = "cpu"
-                self.recommended_steps = 20  # [COMMUNITY] fewer steps on CPU
-            elif self.vram_gb >= 8.0 and not self.is_amd_windows:
-                # Dedicated NVIDIA / AMD-dGPU with plenty of VRAM
-                self.strategy = "gpu"
-            else:
-                # Low-VRAM GPU, integrated AMD, Apple MPS, or AMD on Windows
-                self.strategy = "hybrid"
-                self.recommended_steps = 20  # [COMMUNITY] fewer steps in hybrid
+        # [COMMUNITY] An explicit strategy (constructor argument first, then the
+        # HY3D_STRATEGY environment variable) always wins.  Otherwise
+        # choose_strategy() looks at the device type and its VRAM.  "cpu" and
+        # "hybrid" also lower the recommended number of diffusion steps.
+        forced = self.strategy or os.environ.get("HY3D_STRATEGY", "").strip().lower() or None
+        try:
+            min_vram = float(os.environ.get("HY3D_MIN_VRAM_GB", "8"))
+        except ValueError:
+            min_vram = 8.0
+        self.strategy, self.strategy_reason = choose_strategy(
+            self.device.type, self.vram_gb, forced, min_vram
+        )
+        if self.strategy in ("cpu", "hybrid"):
+            self.recommended_steps = 20  # [COMMUNITY] fewer steps on CPU / hybrid
 
         # ------------------------------------------------------------------
-        # Step 4 – Decide where the VAE (mesh extraction) lives
+        # Step 4 - Decide where the VAE (mesh extraction) lives
         # ------------------------------------------------------------------
-        # In "hybrid" mode we keep the diffusion model on the GPU but move
-        # the VAE to the CPU for mesh extraction.  This is the secret sauce
-        # that lets 4-6 GB cards survive the octree decode.
+        # [COMMUNITY] In "hybrid" mode the diffusion model stays on the GPU but
+        # the VAE (which decodes the 3D grid and needs a lot of memory) lives on
+        # the CPU.  That is what lets 4-6 GB cards finish.  In "gpu" and "cpu"
+        # mode the VAE simply follows the main device.
         if self.strategy == "hybrid":
             self.vae_device = torch.device("cpu")
         else:
@@ -187,41 +264,57 @@ class SmartDeviceManager:
         logger.info(
             f"[SmartDevice] Detected {self.device.type.upper()} "
             f"({self.vram_gb:.1f} GB VRAM / shared RAM). "
-            f"Strategy: {self.strategy.upper()}. "
+            f"Strategy: {self.strategy.upper()} ({self.strategy_reason}). "
             f"Diffusion on {self.device}, VAE on {self.vae_device}. "
             f"Recommended steps: {self.recommended_steps}."
         )
 
-    def get_safe_export_params(self, user_octree=None, user_chunks=None):
-        """
-        Return conservative octree_resolution / num_chunks when running on
-        CPU or in hybrid mode.  Prevents Windows from silently killing the
-        process when RAM runs out.
-
-        The user can still override these from Modly nodes – this is only
-        the safety net when nothing is specified.
-        """
-        if self.strategy == "gpu" and self.vram_gb >= 8:
-            # Powerful GPU – generous defaults
-            return user_octree or 256, user_chunks or 4000
-
-        # CPU or Hybrid – we are RAM-limited
+    # =========================================================================
+    # [COMMUNITY] Export parameters: who decides octree resolution and chunks?
+    # =========================================================================
+    # "octree" = resolution of the 3D grid that is decoded (higher = more
+    # detail, memory grows with the cube of it).  "chunks" = how many grid
+    # points are sent to the decoder at once (bigger = faster but more memory).
+    #
+    # Order of precedence:
+    #   1. A value passed by the caller (Modly node / generator.py)
+    #   2. The HY3D_CHUNKS environment variable (chunks only)
+    #   3. Defaults for the strategy:
+    #        "gpu"        -> octree 256, chunks 8000 (>= 12 GB VRAM) or 4000
+    #        "cpu"/hybrid -> a table by system RAM (cpu_export_defaults)
+    # =========================================================================
+    def cpu_export_defaults(self):
+        """Conservative (octree, chunks) for decoding on the CPU, by system RAM."""
         try:
             import psutil
             ram_gb = psutil.virtual_memory().total / (1024 ** 3)
         except Exception:
             ram_gb = 16.0  # guess
-
         if ram_gb < 12:
-            octree = 128
-            chunks = 1000
-        elif ram_gb < 24:
-            octree = 192
-            chunks = 2000
-        else:
-            octree = 256
-            chunks = 4000
+            return 128, 1000
+        if ram_gb < 24:
+            return 192, 2000
+        return 256, 4000
 
+    def get_safe_export_params(self, user_octree=None, user_chunks=None):
+        """
+        Pick octree_resolution / num_chunks for the mesh export.
+
+        Anything the caller passes explicitly wins.  HY3D_CHUNKS can force the
+        chunk size from the environment.  Otherwise:
+          - "gpu" strategy   -> 8000 chunks (>= 12 GB VRAM) or 4000
+          - CPU / hybrid     -> RAM based table (cpu_export_defaults)
+        """
+        if user_chunks is None:
+            env_chunks = os.environ.get("HY3D_CHUNKS", "").strip()
+            if env_chunks.isdigit():
+                user_chunks = int(env_chunks)
+
+        if self.strategy == "gpu":
+            default_chunks = 8000 if self.vram_gb >= 12 else 4000
+            return user_octree or 256, user_chunks or default_chunks
+
+        octree, chunks = self.cpu_export_defaults()
         return user_octree or octree, user_chunks or chunks
 
 
@@ -239,9 +332,22 @@ class SmartDeviceManager:
 # =============================================================================
 total_cores = os.cpu_count() or 4
 safe_cores = max(1, int(total_cores * 0.75))
+# [COMMUNITY] HY3D_CPU_THREADS overrides the 75 % rule above (handy on CPUs
+# where you want to leave more, or fewer, cores to the rest of the system).
+_env_threads = os.environ.get("HY3D_CPU_THREADS", "").strip()
+if _env_threads.isdigit() and int(_env_threads) > 0:
+    safe_cores = int(_env_threads)
 
 torch.set_num_threads(safe_cores)
-torch.set_num_interop_threads(max(1, int(safe_cores // 2)))
+try:
+    torch.set_num_interop_threads(max(1, int(safe_cores // 2)))
+except RuntimeError:
+    # [COMMUNITY] PyTorch raises RuntimeError if the inter-op thread count is
+    # changed after parallel work has already started in this process (for
+    # example if something ran before this module was imported).  The intra-op
+    # setting above is what matters most, so this is not fatal: we just keep
+    # the existing value instead of failing to load the whole extension.
+    pass
 os.environ["OMP_NUM_THREADS"] = str(safe_cores)
 os.environ["MKL_NUM_THREADS"] = str(safe_cores)
 
@@ -284,12 +390,18 @@ else:
 # The speed-up on CPU is marginal (~10-20 %) but the failure mode is a
 # complete crash. For a community extension that must work on any laptop,
 # we detect this scenario and neuter torch.compile() before it can bite.
+#
+# [COMMUNITY] v2 change: the check used to be "Windows AND no GPU".  With a GPU
+# visible (e.g. a Radeon seen through ROCm) torch.compile() stayed enabled,
+# and it would still need cl.exe (and CUDA graphs with mode="reduce-overhead").
+# It is now disabled on EVERY Windows system.  HY3D_DISABLE_COMPILE=1 does the
+# same on other platforms.
 # =============================================================================
 _DISABLE_COMPILE = False
-if sys.platform == "win32" and not torch.cuda.is_available():
+if sys.platform == "win32" or os.environ.get("HY3D_DISABLE_COMPILE") == "1":
     _DISABLE_COMPILE = True
     warnings.warn(
-        "torch.compile() is disabled on CPU/Windows for stability. "
+        "torch.compile() is disabled on Windows for stability. "
         "Install Visual Studio Build Tools and run from 'x64 Native Tools "
         "Command Prompt' if you want compiled kernels.",
         UserWarning,
@@ -425,6 +537,118 @@ def get_obj_from_str(string, reload=False):
 
 
 # =============================================================================
+# [COMMUNITY] Where does the RAM go while loading?  (_log_mem)
+# =============================================================================
+# Loading the model is where most users see their RAM "explode" for a few
+# minutes.  _log_mem() prints how much RAM this process holds and how much is
+# still free in the whole system.  It is called after every stage of
+# from_single_file (checkpoint read, DiT, VAE, conditioner), so the log shows
+# which stage is the peak:
+#     [MEM] checkpoint read: process 7.3 GB | system free 5.1 GB
+# generator.py adds one more line with the REAL peak of the whole load.
+# =============================================================================
+def _log_mem(tag):
+    """[MEM] Log this process' RAM and the free system RAM, to find the loading peak."""
+    try:
+        import psutil
+        rss = psutil.Process().memory_info().rss / 1024 ** 3
+        free = psutil.virtual_memory().available / 1024 ** 3
+        logger.info(f"[MEM] {tag}: process {rss:.1f} GB | system free {free:.1f} GB")
+    except Exception:
+        pass
+
+
+# =============================================================================
+# [COMMUNITY] Lower RAM peak when loading the DiT  (OPT-IN: HY3D_LOW_PEAK_LOAD=1)
+# =============================================================================
+# Standard loading does this:
+#   1. read the whole checkpoint into RAM ................. S
+#   2. build the DiT in float32 (twice the size) ........... 2S  (both at once!)
+#   3. copy the weights in, then convert to fp16 / the final dtype
+# so the peak is about 2.8 x the checkpoint size.
+#
+# The low-peak loader instead builds the network on the "meta" device (shapes
+# only, no memory) and then attaches the checkpoint tensors directly to it
+# (load_state_dict(assign=True)).  No float32 copy is ever made, so the peak
+# drops to about 1 x the checkpoint size with a GPU.  With CPU-only (final
+# model in float32) the saving is smaller, because the finished model is
+# still twice the checkpoint.
+#
+# Safety net: if anything fails (a layer that reads its own weights during
+# __init__, missing keys, parameters left on "meta"...) _load_dit_low_peak()
+# logs "[LOW-PEAK] failed ..." and returns None.  The caller then uses the
+# standard loader, and the checkpoint is still untouched.
+#
+# STATUS: experimental, OFF by default, not validated on real hardware yet.
+# Only the DiT uses it (it is ~90 % of the weights); VAE and conditioner use
+# the standard path because the conditioner may load its own weights.
+# =============================================================================
+class _MetaParams:
+    """
+    Context manager: while it is active, every nn.Parameter is moved to the
+    "meta" device as soon as it is registered (so it takes no memory), while
+    buffers stay real.  Same idea as accelerate.init_empty_weights, without
+    needing accelerate.
+    """
+
+    def __enter__(self):
+        self._orig = torch.nn.Module.register_parameter
+        orig = self._orig
+
+        def register_parameter(module, name, param):
+            orig(module, name, param)
+            p = module._parameters.get(name)
+            if p is not None and p.device.type != "meta":
+                module._parameters[name] = torch.nn.Parameter(
+                    p.data.to("meta"), requires_grad=p.requires_grad
+                )
+
+        torch.nn.Module.register_parameter = register_parameter
+        return self
+
+    def __exit__(self, *exc):
+        torch.nn.Module.register_parameter = self._orig
+        return False
+
+
+def _load_dit_low_peak(model_config, ckpt):
+    """
+    [COMMUNITY] (opt-in, HY3D_LOW_PEAK_LOAD=1) Load the big DiT with a much lower RAM peak.
+
+    Standard path: build the DiT in float32 (about 2x the fp16 checkpoint) while
+    the whole checkpoint is also in RAM -> peak of ~2.8x the checkpoint size.
+    This path: build the DiT on the meta device (no memory) and attach the
+    checkpoint tensors directly (load_state_dict(assign=True)) -> peak of ~1x.
+
+    Returns the model, or None if anything goes wrong (the caller then uses the
+    standard loader, and ckpt['model'] is still untouched).
+    """
+    sd = ckpt.get('model')
+    if sd is None:
+        return None
+    try:
+        with _MetaParams():
+            model = instantiate_from_config(model_config)
+        _log_mem("DiT built on meta device")
+        model.load_state_dict(sd, assign=True)
+        leftover = [n for n, prm in model.named_parameters() if prm.is_meta]
+        if leftover:
+            raise RuntimeError(f"{len(leftover)} parameters not loaded (e.g. {leftover[0]})")
+    except Exception as exc:
+        logger.warning(
+            f"[LOW-PEAK] failed ({type(exc).__name__}: {str(exc)[:200]}); using the standard loader."
+        )
+        model = None
+        gc.collect()
+        return None
+    ckpt.pop('model', None)   # the tensors now live inside the model
+    logger.info("[LOW-PEAK] DiT attached directly to the checkpoint tensors (no float32 copy).")
+    return model
+
+
+
+
+# =============================================================================
 # [COMMUNITY] Robust Config Instantiation with Import Fallbacks
 # =============================================================================
 # The upstream code assumes the package is always installed as "hy3dshape".
@@ -529,16 +753,57 @@ class Hunyuan3DDiTPipeline:
                     ckpt[model_name] = {}
                 ckpt[model_name][new_key] = value
         else:
-            ckpt = torch.load(ckpt_path, map_location='cpu', weights_only=True)
+            # =================================================================
+            # [COMMUNITY] Reading the .ckpt: plain torch.load by default
+            # =================================================================
+            # The default is the original behaviour (the whole file is read
+            # into RAM), which is known to work on 16 GB Windows machines.
+            # mmap (HY3D_MMAP=1) maps the file from disk instead of copying
+            # it, but on Windows it can be MUCH slower (a test took 5 minutes)
+            # and the mapped pages still count against the process, so it is
+            # opt-in.  If mmap is not supported it falls back automatically.
+            # =================================================================
+            if os.environ.get("HY3D_MMAP") == "1":
+                try:
+                    ckpt = torch.load(ckpt_path, map_location='cpu', weights_only=True, mmap=True)
+                    logger.info("Checkpoint memory-mapped (HY3D_MMAP=1).")
+                except (TypeError, RuntimeError, ValueError) as exc:
+                    logger.warning(f"mmap load not available ({exc}); loading the checkpoint into RAM.")
+                    ckpt = torch.load(ckpt_path, map_location='cpu', weights_only=True)
+            else:
+                ckpt = torch.load(ckpt_path, map_location='cpu', weights_only=True)
+
+        _log_mem("checkpoint read")
 
         # load model
-        model = instantiate_from_config(config['model'])
-        model.load_state_dict(ckpt['model'])
+        # =====================================================================
+        # [COMMUNITY] Load the three components one at a time and let go of
+        # each checkpoint section as soon as it has been used
+        # =====================================================================
+        # ckpt.pop(...) (instead of ckpt[...]) removes a section from the
+        # dictionary the moment it is loaded, so Python can free its tensors
+        # before the next network is built.  gc.collect() makes that happen
+        # right away.  The _log_mem lines print RAM after each stage.
+        # The DiT may use the low-peak loader (see _load_dit_low_peak).
+        # =====================================================================
+        model = None
+        if os.environ.get("HY3D_LOW_PEAK_LOAD") == "1":
+            model = _load_dit_low_peak(config['model'], ckpt)
+        if model is None:
+            model = instantiate_from_config(config['model'])
+            model.load_state_dict(ckpt.pop('model'))
+        gc.collect()
+        _log_mem("DiT loaded")
         vae = instantiate_from_config(config['vae'])
-        vae.load_state_dict(ckpt['vae'], strict=False)
+        vae.load_state_dict(ckpt.pop('vae'), strict=False)
+        gc.collect()
+        _log_mem("VAE loaded")
         conditioner = instantiate_from_config(config['conditioner'])
         if 'conditioner' in ckpt:
-            conditioner.load_state_dict(ckpt['conditioner'])
+            conditioner.load_state_dict(ckpt.pop('conditioner'))
+        del ckpt
+        gc.collect()
+        _log_mem("conditioner loaded (checkpoint released)")
         image_processor = instantiate_from_config(config['image_processor'])
         scheduler = instantiate_from_config(config['scheduler'])
 
@@ -951,7 +1216,7 @@ class Hunyuan3DDiTPipeline:
         box_v=1.01,
         octree_resolution=384,
         mc_level=-1 / 512,
-        num_chunks=8000,
+        num_chunks=None,
         mc_algo=None,
         output_type: Optional[str] = "trimesh",
         enable_pbar=True,
@@ -1069,69 +1334,109 @@ class Hunyuan3DDiTPipeline:
 
         return result
 
-    def _export(
-        self,
-        latents,
-        output_type='trimesh',
-        box_v=1.01,
-        mc_level=0.0,
-        num_chunks=2000,          # [COMMUNITY] lowered from 20000 for modest hardware
-        octree_resolution=256,
-        mc_algo='mc',
-        enable_pbar=True
-    ):
-        if not output_type == "latent":
-            # =================================================================
-            # [COMMUNITY] Hybrid mode: move VAE to the right device
-            # =================================================================
-            # In "hybrid" strategy the diffusion model stays on GPU but the
-            # VAE is moved to CPU before mesh extraction.  This prevents the
-            # GPU from running out of VRAM during the octree decode.
-            # =================================================================
-            target_device = self.vae_device if self.strategy == "hybrid" else self.device
-            self.vae.to(target_device)
-            latents = latents.to(target_device)
+    # =========================================================================
+    # [COMMUNITY] Mesh export: three small methods instead of one long one
+    # =========================================================================
+    #   _export()               decides WHERE to decode (GPU or CPU), runs
+    #                           _decode_on(), and if the GPU fails it prints
+    #                           the reason and runs it again on the CPU.
+    #   _decode_on()            VAE decode + surface extraction on ONE device.
+    #                           CPU = float32 + fewer threads + heartbeat log.
+    #   _start_export_monitor() background thread that writes a line every
+    #                           30 s so a slow CPU export never looks frozen.
+    # Log markers you will see: [CPU EXPORT], [GPU EXPORT], [EXPORT].
+    # =========================================================================
+    @staticmethod
+    def _start_export_monitor(describe, interval=30.0):
+        """Log a heartbeat while a long export runs, so nobody thinks it froze."""
+        stop = threading.Event()
+        t0 = time.time()
 
-            # =================================================================
-            # [COMMUNITY] Aggressive RAM cleanup before the heaviest operation
-            # =================================================================
-            # The diffusion phase may have left large temporary tensors in
-            # memory.  We force Python to collect garbage NOW so those
-            # tensors disappear before the VAE decode starts asking for
-            # hundreds of megabytes (or gigabytes) of fresh RAM.
-            # =================================================================
-            gc.collect()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+        def _run():
+            while not stop.wait(interval):
+                logger.info(f"[EXPORT] still running... {time.time() - t0:.0f}s elapsed. {describe()}")
 
-            # =================================================================
-            # [COMMUNITY] CPU-optimised mesh extraction
-            # =================================================================
-            # When running on CPU we:
-            #   1. Silence tqdm to avoid console spam on slow machines
-            #   2. Use safe_cores (not total_cores) to leave RAM headroom
-            #   3. Measure and log elapsed time so users know it is working
-            #   4. Restore the original thread count afterwards
-            # =================================================================
-            is_cpu = str(target_device) == 'cpu'
-            if is_cpu:
-                actual_enable_pbar = False
-                original_threads = torch.get_num_threads()
-                # Use safe_cores instead of total_cores.  Each PyTorch thread
-                # allocates its own workspace buffers; fewer threads = less
-                # peak RAM and a happier Windows Task Manager.
-                mesh_threads = max(1, safe_cores - 1)
-                torch.set_num_threads(mesh_threads)
-                logger.info(
-                    f"[CPU EXPORT] Mesh extraction: octree={octree_resolution}, "
-                    f"chunks={num_chunks}, threads={torch.get_num_threads()}. "
-                    f"This may take several minutes on CPU..."
-                )
-                start_time = time.time()
-            else:
-                actual_enable_pbar = enable_pbar
-                start_time = None
+        threading.Thread(target=_run, daemon=True).start()
+        return stop
 
+    def _decode_on(self, target_device, latents, box_v, mc_level, num_chunks,
+                   octree_resolution, mc_algo, enable_pbar):
+        """Run VAE decode + surface extraction on one device. Returns the raw outputs."""
+        target_device = torch.device(target_device)
+        is_cpu = target_device.type == "cpu"
+
+        # =================================================================
+        # [COMMUNITY] Right device AND right precision for the VAE
+        # =================================================================
+        # Half precision (float16) is fast on a GPU but extremely slow on a
+        # CPU, which has no good kernels for it.  The old code moved the VAE
+        # to the CPU but left it in float16, which is why a mesh export could
+        # run for hours.  So: CPU -> float32 always; GPU -> the pipeline dtype.
+        # The VAE and the latents are converted every call, so the VAE can be
+        # moved back and forth (for example after a GPU->CPU fallback) safely.
+        # =================================================================
+        vae_dtype = torch.float32 if is_cpu else self.dtype
+        self.vae.to(device=target_device, dtype=vae_dtype)
+        latents = latents.to(device=target_device, dtype=vae_dtype)
+
+        # =================================================================
+        # [COMMUNITY] Aggressive RAM cleanup before the heaviest operation
+        # =================================================================
+        # The diffusion phase may have left large temporary tensors in memory.
+        # We collect garbage NOW so they are gone before the VAE decode asks
+        # for hundreds of megabytes (or gigabytes) of fresh RAM.
+        # =================================================================
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        original_threads = torch.get_num_threads()
+        stop_monitor = None
+        start_time = time.time()
+
+        # =================================================================
+        # [COMMUNITY] CPU-optimised mesh extraction
+        # =================================================================
+        # When running on the CPU we:
+        #   1. Use safe_cores - 1 threads (each PyTorch thread allocates its
+        #      own workspace buffers; fewer threads = less peak RAM and a
+        #      responsive Windows) and restore the original count afterwards.
+        #   2. Keep tqdm silent (it spams the console on slow machines) and
+        #      use a heartbeat instead: every 30 s the log says how much of
+        #      the grid has been decoded.  geo_decoder.count is the number of
+        #      query points already processed; for the default "Vanilla" decoder
+        #      the total is (octree_resolution + 1) ** 3, so we can show a %.
+        #   3. Log the total elapsed time at the end.
+        # =================================================================
+        if is_cpu:
+            mesh_threads = max(1, safe_cores - 1)
+            torch.set_num_threads(mesh_threads)
+            logger.info(
+                f"[CPU EXPORT] Mesh extraction: octree={octree_resolution}, "
+                f"chunks={num_chunks}, threads={torch.get_num_threads()}, dtype=float32. "
+                f"This may take several minutes on CPU..."
+            )
+            expected = None
+            if type(self.vae.volume_decoder).__name__ == "VanillaVolumeDecoder":
+                expected = (int(octree_resolution) + 1) ** 3
+            self.vae.geo_decoder.count = 0
+
+            def _describe():
+                done = getattr(self.vae.geo_decoder, "count", 0)
+                if expected:
+                    return f"Decoded {min(100.0, 100.0 * done / expected):.1f}% of the grid."
+                return f"Decoded {done} query points."
+
+            stop_monitor = self._start_export_monitor(_describe)
+            actual_enable_pbar = False
+        else:
+            logger.info(
+                f"[GPU EXPORT] Mesh extraction on {target_device}: octree={octree_resolution}, "
+                f"chunks={num_chunks}, dtype={vae_dtype}."
+            )
+            actual_enable_pbar = enable_pbar
+
+        try:
             latents = 1. / self.vae.scale_factor * latents
             latents = self.vae(latents)
             outputs = self.vae.latents2mesh(
@@ -1143,20 +1448,79 @@ class Hunyuan3DDiTPipeline:
                 mc_algo=mc_algo,
                 enable_pbar=actual_enable_pbar,
             )
-
+        finally:
+            if stop_monitor is not None:
+                stop_monitor.set()
             if is_cpu:
-                elapsed = time.time() - start_time
                 torch.set_num_threads(original_threads)
-                logger.info(
-                    f"[CPU EXPORT] Done in {elapsed:.1f}s ({elapsed/60:.1f} min)."
-                )
 
-            # [COMMUNITY] Manual offload: send VAE back to CPU
-            if getattr(self, "manual_offload", False):
-                self.vae.to("cpu")
+        elapsed = time.time() - start_time
+        label = "CPU" if is_cpu else "GPU"
+        logger.info(f"[{label} EXPORT] Done in {elapsed:.1f}s ({elapsed / 60:.1f} min).")
+        return outputs
+
+    def _export(
+        self,
+        latents,
+        output_type='trimesh',
+        box_v=1.01,
+        mc_level=0.0,
+        num_chunks=None,
+        octree_resolution=256,
+        mc_algo='mc',
+        enable_pbar=True
+    ):
+        if output_type == "latent":
+            return latents
+
+        if num_chunks is None or octree_resolution is None:
+            safe_octree, safe_chunks = self._device_mgr.get_safe_export_params(octree_resolution, num_chunks)
+            octree_resolution, num_chunks = safe_octree, safe_chunks
+
+        target_device = self.vae_device if self.strategy == "hybrid" else self.device
+        target_device = torch.device(target_device)
+
+        if target_device.type != "cpu":
+            try:
+                outputs = self._decode_on(
+                    target_device, latents, box_v, mc_level, num_chunks,
+                    octree_resolution, mc_algo, enable_pbar,
+                )
+            except Exception as exc:
+                # =========================================================
+                # [COMMUNITY] GPU export failed -> say why, finish on the CPU
+                # =========================================================
+                # Typical causes: out of VRAM, or an operator the GPU build of
+                # PyTorch does not support (common on AMD under Windows).
+                # Instead of a cryptic crash or a silent hang we print the
+                # reason and run the same export on the CPU in float32, with
+                # the chunk size capped to what the CPU table allows.  It is
+                # much slower, but the user still gets a mesh.  If you see
+                # "[EXPORT] GPU decode failed" in a bug report, that line
+                # contains the real cause - ask for it.
+                # =========================================================
+                import traceback
+                traceback.print_exc()
+                logger.warning(
+                    f"[EXPORT] GPU decode failed ({type(exc).__name__}: {str(exc)[:200]}). "
+                    f"Falling back to CPU (float32). This will be much slower."
+                )
                 free_vram()
+                cpu_chunks = min(num_chunks, self._device_mgr.cpu_export_defaults()[1])
+                outputs = self._decode_on(
+                    "cpu", latents, box_v, mc_level, cpu_chunks,
+                    octree_resolution, mc_algo, enable_pbar,
+                )
         else:
-            outputs = latents
+            outputs = self._decode_on(
+                target_device, latents, box_v, mc_level, num_chunks,
+                octree_resolution, mc_algo, enable_pbar,
+            )
+
+        # [COMMUNITY] Manual offload: send VAE back to CPU
+        if getattr(self, "manual_offload", False):
+            self.vae.to("cpu")
+            free_vram()
 
         if output_type == 'trimesh':
             outputs = export_to_trimesh(outputs)
@@ -1186,7 +1550,7 @@ class Hunyuan3DDiTFlowMatchingPipeline(Hunyuan3DDiTPipeline):
         octree_resolution=384,
         mc_level=0.0,
         mc_algo=None,
-        num_chunks=2000,          # [COMMUNITY] lowered for modest hardware
+        num_chunks=None,          # [COMMUNITY] None = let SmartDeviceManager choose
         output_type: Optional[str] = "trimesh",
         enable_pbar=True,
         mask=None,
