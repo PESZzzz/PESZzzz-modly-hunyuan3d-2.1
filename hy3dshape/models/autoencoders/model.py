@@ -23,7 +23,25 @@
 # by Tencent in accordance with TENCENT HUNYUAN COMMUNITY LICENSE AGREEMENT.
 
 
+# ============================================================================
+# [COMMUNITY] What changed in this file
+# ============================================================================
+# Only one thing: an OPTIONAL speed-up for the volume decoding step.
+#
+# While the VAE turns the latents into a 3D grid, the same latent tokens are
+# queried thousands of times (once per chunk of grid points).  The decoder's
+# cross-attention recomputes a LayerNorm and the K/V projection of all latent
+# tokens on EVERY chunk, even though they never change.  _cached_latent_kv()
+# keeps the K/V from the first chunk and reuses it, then always clears the
+# cache.  My estimate of the saving is around 15-20 % with small chunks.
+#
+# STATUS: experimental, OFF by default (HY3D_KV_CACHE=1 turns it on), and not
+# validated on real hardware.  It is never used with FlashVDM because its batch
+# layout changes between levels.  Everything else in this file is the original.
+# ============================================================================
+
 import os
+from contextlib import contextmanager
 from typing import Union, List
 
 import numpy as np
@@ -35,6 +53,33 @@ from .attention_blocks import FourierEmbedder, Transformer, CrossAttentionDecode
 from .surface_extractors import MCSurfaceExtractor, SurfaceExtractors
 from .volume_decoders import VanillaVolumeDecoder, FlashVDMVolumeDecoding, HierarchicalVolumeDecoding
 from ...utils import logger, synchronize_timer, smart_load_model
+
+
+@contextmanager
+def _cached_latent_kv(geo_decoder, enabled=True):
+    """
+    [COMMUNITY] Reuse the K/V projection of the latents while decoding.
+
+    Inside the block the decoder's cross-attention keeps the K/V it computes
+    for the first chunk and reuses it for the rest.  The cache is ALWAYS
+    cleared when the block ends, even on error, so it can never leak into the
+    next generation.  If the decoder does not have the expected attributes the
+    context manager silently does nothing.
+    """
+    attn = None
+    try:
+        attn = geo_decoder.cross_attn_decoder.attn
+    except AttributeError:
+        enabled = False
+    if enabled and attn is not None:
+        attn.kv_cache = True
+        attn.data = None
+    try:
+        yield
+    finally:
+        if attn is not None:
+            attn.kv_cache = False
+            attn.data = None
 
 
 class DiagonalGaussianDistribution(object):
@@ -209,8 +254,18 @@ class VectsetVAE(nn.Module):
         self.surface_extractor = surface_extractor
 
     def latents2mesh(self, latents: torch.FloatTensor, **kwargs):
+        # =================================================================
+        # [COMMUNITY] Optional K/V cache during volume decoding
+        # =================================================================
+        # Only with the Vanilla or Hierarchical decoders (their latents do not
+        # change between chunks), and only if HY3D_KV_CACHE=1.  Experimental:
+        # not validated on real hardware, so it is OFF by default.
+        # =================================================================
+        use_kv_cache = (os.environ.get('HY3D_KV_CACHE') == '1'
+                        and isinstance(self.volume_decoder, (VanillaVolumeDecoder, HierarchicalVolumeDecoding)))
         with synchronize_timer('Volume decoding'):
-            grid_logits = self.volume_decoder(latents, self.geo_decoder, **kwargs)
+            with _cached_latent_kv(self.geo_decoder, use_kv_cache):
+                grid_logits = self.volume_decoder(latents, self.geo_decoder, **kwargs)
         with synchronize_timer('Surface extraction'):
             outputs = self.surface_extractor(grid_logits, **kwargs)
         return outputs
