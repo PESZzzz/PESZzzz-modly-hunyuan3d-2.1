@@ -2,12 +2,13 @@
 
 [English](README.md) | **Español**
 
-## Nueva actualización to' wapa :D!
+## Otra actualización to' wapa :D!
 
-**PESZzzz Modly hunyuan3d-2.1 v1.1.1 está aquí!**
-Espera, espera, espera. ¿Se ha actualizado Modly y nadie me ha dicho que mi extensión no funciona?
+**PESZzzz Modly hunyuan3d-2.1 v1.2 está aquí!**
 
-Bueno, pues ya está arreglada.
+El proceso de decodificación era demasiado lento en la CPU. Ahora puedes utilizar tu GPU, dependiendo de tu ordenador, y es mucho más rápido :D
+Por favor, avísame si te encuentras con algún fallo o problema. POR FAVOR D:
+No tengo una GPU AMD, así que he intentado simularla en mi ordenador, lo que significa que aún podría explotar xd
 
 Puedes ver **todos** los cambios aquí (en inglés): [CHANGELOG.md](CHANGELOG.md)
 
