@@ -4,6 +4,44 @@ All changes will be documented in this file :D!
 
 ... By AI, I'm so dumb for this.
 
+## [V1.2.0] - 2026-11-26
+
+## The AMD GPU Fix + Memory Work (`pipelines.py`)
+
+A user waited HOURS in `[CPU EXPORT]`. Turns out the extension was sending every AMD GPU on Windows to the CPU, no matter how much VRAM it had. Fixed, and while I was there I touched a few more things :D!
+
+- **Strategy by VRAM**: The Smart Device Manager now decides only from the VRAM PyTorch reports: 8 GB or more runs everything on the GPU, less uses Hybrid, no GPU uses CPU. No more "AMD on Windows = Hybrid" rule. The log says WHY it chose each one (`Strategy=GPU (16.0 GB VRAM >= 8.0 GB)`).
+- **Float32 CPU Export**: When the mesh export runs on the CPU, the VAE is converted to `float32`. It used to stay in `float16`, which is brutally slow on a CPU.
+- **GPU Export with Automatic CPU Fallback**: If the GPU export fails (out of memory, unsupported operator...), the log prints the real reason (`[EXPORT] GPU decode failed ...`) and the export is finished on the CPU instead of crashing or hanging.
+- **Export Heartbeat**: Long CPU exports write a line every 30 seconds with the percentage of the 3D grid already decoded. Slow no longer looks like frozen.
+- **Smarter Chunk Sizes**: The mesh chunk size is picked from the strategy (and your RAM on CPU) instead of one fixed value. You can force it with `HY3D_CHUNKS`.
+- **`torch.compile` Guard Everywhere on Windows**: It used to be disabled only on Windows without a GPU. Now it is disabled on every Windows system.
+- **Safer Thread Setup**: If PyTorch refuses to change the inter-op thread count (parallel work already started), the extension keeps loading instead of failing. `HY3D_CPU_THREADS` lets you set the thread count.
+- **Checkpoint Sections Released As Loaded**: The DiT, VAE and conditioner sections are removed from the checkpoint dictionary as soon as each one is loaded, so the next network is built with less RAM in use.
+- **Memory Measurement**: The log now shows RAM after each loading stage (`[MEM] DiT loaded: ...`).
+- **Optional Memory-Mapped Loading**: `HY3D_MMAP=1` reads the `.ckpt` through virtual memory. Off by default: on Windows it was slower in my tests.
+- **Optional Low-Peak Loading (experimental)**: `HY3D_LOW_PEAK_LOAD=1` builds the big DiT on the `meta` device and attaches the checkpoint tensors directly, avoiding a `float32` copy. Off by default. If anything fails it falls back to the normal loader and tells you in the log.
+
+## Generator Optimization (`generator.py`)
+- **Logs Where Modly Can See Them**: The `[HY3D21-DEBUG]` lines now go to stderr. Modly's "Last output" box only shows stderr, so these lines used to be invisible exactly when the process died.
+- **Crash Traces**: `faulthandler` is enabled, so a native crash leaves a traceback in the log instead of a mysterious `exit code 1`.
+- **Memory Warning Before Loading**: Compares the estimated memory needed with your free RAM plus pagefile and writes it to the log. It only warns, it never blocks the load. `HY3D_SKIP_RAM_CHECK=1` silences it.
+- **Real RAM Peak**: One line with the peak RAM of the whole model load (`[MEM] model load: peak process RAM ...`).
+- **Strategy Line at Startup**: One line saying where each part of the pipeline runs and why. The first thing to ask for in a bug report.
+- **Chunk Selection**: CPU-only keeps the original chunk size (8000); with a GPU the pipeline decides. A `num_chunks` value from the node always wins.
+- **Bug Fixes**: `_free_vram()` used `torch` without importing it. The `load_state_dict` compatibility wrapper now forwards extra keyword arguments (like `assign=True`) instead of failing with a `TypeError`.
+
+## Decoder Optimization (`model.py`)
+- **Optional K/V Cache (experimental)**: With `HY3D_KV_CACHE=1`, the cross-attention keeps the K/V projection of the latents from the first chunk and reuses it while decoding the volume, and the cache is always cleared afterwards. Off by default.
+
+## Docs
+- `summary.md` rewritten: it now describes what the code really does, including what is optional and what is not tested yet.
+- Every change above has a `[COMMUNITY]` comment explaining how it works.
+
+## Heads Up (the honest part)
+- Tested: Windows, Ryzen 5, 16 GB RAM, no GPU (the CPU-only path).
+- **NOT tested on a real AMD GPU yet.** The strategy by VRAM, the GPU export and the GPU-to-CPU fallback were only checked with simulated objects. If you try it on a Radeon, please open an issue with the `Strategy=...` line from your log.
+
 ## [V1.1.1] - 2026-08-22
 
 Just Modly things, it doesn't matter
