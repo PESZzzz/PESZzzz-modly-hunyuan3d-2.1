@@ -12,6 +12,35 @@ The hy3dshape/ source code is bundled with this extension (not downloaded
 from the HF Space at install time).  Our community-optimised files live
 inside hy3dshape/ replacing the upstream originals.
 """
+# ============================================================================
+# [COMMUNITY] How this file works
+# ============================================================================
+# Modly runs this file in its own subprocess.  The life of a generation is:
+#
+#   load()      once per session.  Checks that the machine has enough memory
+#               (_check_ram_for_load, only warns), picks cuda / mps / cpu and a
+#               dtype (float16 on cuda, float32 otherwise), and builds the
+#               pipeline from hy3dshape/pipelines.py.  The whole load is wrapped
+#               in _PeakMemory so the log shows the real RAM peak.
+#   generate()  per image.  _preprocess() removes the background (rembg, with a
+#               pip install of onnxruntime and a plain-PIL fallback), then the
+#               pipeline samples the 3D latents and exports the mesh.  Where the
+#               mesh export runs (GPU or CPU) is decided in pipelines.py by the
+#               SmartDeviceManager - see the [COMMUNITY] notes there.
+#   unload()    frees VRAM / RAM.
+#
+# Things worth knowing when you read a log from this extension:
+#   - Every line written by _log() starts with [HY3D21-DEBUG ...].  They go to
+#     stderr on purpose: Modly only shows stderr in its "Last output" box.
+#   - "[MEM] ..." lines tell you how much RAM loading used.
+#   - "Strategy=... (reason)" tells you where each part of the pipeline runs.
+#   - Optional environment variables are listed at the top of
+#     hy3dshape/pipelines.py (HY3D_STRATEGY, HY3D_MMAP, HY3D_LOW_PEAK_LOAD ...).
+#     Set one on Windows with:  setx NAME VALUE   and restart Modly completely.
+#   - HY3D_SKIP_RAM_CHECK=1 silences the memory warning before loading.
+#
+# Look for "[COMMUNITY]" tags in the comments below.
+# ============================================================================
 import gc
 import io
 import os
@@ -50,7 +79,10 @@ def _log(msg: str) -> None:
     """Log with timestamp and prefix for easy filtering in Modly logs."""
     ts = time.strftime("%Y-%m-%d %H:%M:%S")
     safe_msg = msg.encode("ascii", "replace").decode("ascii")
-    print(f"[HY3D21-DEBUG {ts}] {safe_msg}", flush=True)
+    # [COMMUNITY] stderr, not stdout.  Modly's "Last output" excerpt (the one
+    # shown when the process dies) only contains stderr, so these lines used
+    # to be invisible exactly when they were needed.
+    print(f"[HY3D21-DEBUG {ts}] {safe_msg}", file=sys.stderr, flush=True)
 
 
 def _mem_info() -> str:
@@ -73,9 +105,131 @@ def _mem_info() -> str:
 
 def _free_vram():
     """Free residual GPU memory to prevent hangs on laptops and AMD."""
+    import torch  # [COMMUNITY] torch is imported lazily in this file; it was missing here
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
+
+
+# =============================================================================
+# [COMMUNITY] Memory warning before loading  (_check_ram_for_load)
+# =============================================================================
+# Loading builds the networks in float32, which is twice the size of the fp16
+# checkpoint file, so the peak is roughly 2.2 x the file size.  This function
+# compares that estimate with the free RAM plus the free pagefile and writes
+# a line to the log:
+#     RAM check: need ~16.1 GB (checkpoint 7.3 GB), free RAM 9.0 GB, ...
+# It NEVER blocks the load.  Windows can grow its pagefile on demand, so "free
+# pagefile" understates what is really available; a hard stop would refuse
+# loads that actually work (this was learned the hard way during testing).
+# It only warns, so users know what to close if loading fails with
+# "not enough memory".  It needs psutil; without it the check is skipped.
+# =============================================================================
+def _check_ram_for_load(weights_folder: Path) -> None:
+    """
+    Log (never block) how much memory the load is expected to need.
+
+    The pipeline builds the networks in float32 (twice the size of the fp16
+    checkpoint on disk), so the peak is roughly 2.2x the checkpoint size.
+    This only WARNS: Windows can grow its pagefile on demand, so "free swap"
+    understates what is really available and a hard stop would block loads
+    that work.  Set HY3D_SKIP_RAM_CHECK=1 to silence it.
+    """
+    if os.environ.get("HY3D_SKIP_RAM_CHECK") == "1":
+        return
+    try:
+        import psutil
+    except ImportError:
+        return
+    try:
+        sizes = [p.stat().st_size for p in Path(weights_folder).glob("model*")
+                 if p.suffix in (".ckpt", ".safetensors")]
+    except OSError:
+        return
+    if not sizes:
+        return
+    ckpt_gb = max(sizes) / 1024 ** 3
+    need_gb = ckpt_gb * 2.2
+    avail_gb = psutil.virtual_memory().available / 1024 ** 3
+    swap_gb = psutil.swap_memory().free / 1024 ** 3
+    _log(f"RAM check: need ~{need_gb:.1f} GB (checkpoint {ckpt_gb:.1f} GB), "
+         f"free RAM {avail_gb:.1f} GB, free swap/pagefile {swap_gb:.1f} GB")
+    if avail_gb >= need_gb:
+        return
+    if avail_gb + swap_gb >= need_gb:
+        _log("WARNING: not enough free RAM; Windows will use the pagefile. "
+             "Loading will work but be very slow.")
+        return
+    _log(
+        f"WARNING: loading needs about {need_gb:.0f} GB (RAM + pagefile) and only "
+        f"{avail_gb + swap_gb:.0f} GB are free right now. It may fail with 'not enough memory'. "
+        "Close other programs (browsers, other Modly/python processes) or enlarge the Windows pagefile."
+    )
+
+
+# =============================================================================
+# [COMMUNITY] Real RAM peak of a block of code  (_PeakMemory)
+# =============================================================================
+# A background thread samples this process' RAM and the free system RAM every
+# 0.2 s while the block runs.  On exit it writes one line:
+#     [MEM] model load: peak process RAM 11.9 GB | lowest free system RAM 1.4 GB
+# On Windows it uses the exact "peak working set" reported by the OS, which is
+# more reliable than sampling.  It turns "the RAM explodes when it starts" into
+# a number you can compare between versions or settings.  If psutil is not
+# installed it does nothing.
+# =============================================================================
+class _PeakMemory:
+    """
+    Measure the real RAM peak of a block (e.g. model loading) and log it, so
+    "RAM explodes at start" becomes a number: peak of THIS process and the
+    lowest free system RAM seen while it ran.
+    """
+
+    def __init__(self, label, interval=0.2):
+        self.label, self.interval = label, interval
+        self._stop = threading.Event()
+        self._lowest_free = None
+        self._max_rss = 0.0
+
+    def _sample(self, psutil, proc):
+        try:
+            self._max_rss = max(self._max_rss, proc.memory_info().rss / 1024 ** 3)
+            free = psutil.virtual_memory().available / 1024 ** 3
+            if self._lowest_free is None or free < self._lowest_free:
+                self._lowest_free = free
+        except Exception:
+            pass
+
+    def __enter__(self):
+        try:
+            import psutil
+            proc = psutil.Process()
+        except Exception:
+            self._thread = None
+            return self
+        self._psutil, self._proc = psutil, proc
+
+        def _run():
+            while not self._stop.wait(self.interval):
+                self._sample(psutil, proc)
+
+        self._sample(psutil, proc)
+        self._thread = threading.Thread(target=_run, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        if self._thread is not None:
+            self._stop.set()
+            self._sample(self._psutil, self._proc)
+            try:
+                peak = getattr(self._proc.memory_info(), "peak_wset", None)  # Windows only
+                peak_gb = peak / 1024 ** 3 if peak else self._max_rss
+            except Exception:
+                peak_gb = self._max_rss
+            _log(f"[MEM] {self.label}: peak process RAM {peak_gb:.1f} GB | "
+                 f"lowest free system RAM {self._lowest_free:.1f} GB")
+        return False
 
 
 def _install_onnxruntime() -> bool:
@@ -140,6 +294,14 @@ class Hunyuan3D21Generator(BaseGenerator):
     def load(self) -> None:
         """Load pipeline into memory from local hy3dshape package."""
         _log("=== load() START ===")
+        # [COMMUNITY] faulthandler writes a Python traceback to stderr if the
+        # process crashes natively (access violation, abort...).  Without it
+        # such crashes end with "exit code 1" and an empty log.
+        try:
+            import faulthandler
+            faulthandler.enable(file=sys.stderr)  # native crash -> traceback in the log
+        except Exception:
+            pass
         if self._model is not None:
             _log("Model already loaded, skipping load().")
             return
@@ -175,12 +337,18 @@ class Hunyuan3D21Generator(BaseGenerator):
 
         shape_weights_dir = self._weights_dir / "generate"
         _log(f"Loading pipeline from: {shape_weights_dir}")
+        # [COMMUNITY] Only logs an estimate / warning, never stops the load.
+        _check_ram_for_load(shape_weights_dir / _DIT_SUBFOLDER)
 
         # --- PARCHE DE COMPATIBILIDAD PARA TRANSFORMERS / MODLY ---
         # Intercepta load_state_dict para renombrar las llaves de atención al vuelo
+        # [COMMUNITY] The wrapper accepts **kwargs and forwards them, so callers
+        # can still pass options such as assign=True (used by the optional
+        # low-peak loader in pipelines.py).  Before, any extra keyword made the
+        # wrapper fail with a TypeError.
         original_load_state_dict = torch.nn.Module.load_state_dict
 
-        def patched_load_state_dict(self_module, state_dict, strict=True):
+        def patched_load_state_dict(self_module, state_dict, strict=True, **kwargs):
             new_sd = {}
             remapped = False
             for k, v in state_dict.items():
@@ -200,20 +368,32 @@ class Hunyuan3D21Generator(BaseGenerator):
                 new_sd[new_k] = v
             if remapped:
                 _log(f"[Patch] Remapped state_dict keys for {self_module.__class__.__name__}")
-            return original_load_state_dict(self_module, new_sd, strict=strict)
+            return original_load_state_dict(self_module, new_sd, strict=strict, **kwargs)
 
         torch.nn.Module.load_state_dict = patched_load_state_dict
         # ---------------------------------------------------------
 
         try:
-            self._model = PipelineClass.from_pretrained(
-                str(shape_weights_dir),
-                subfolder=_DIT_SUBFOLDER,
-                use_safetensors=False,
-                device=device,
-                dtype=dtype,
-            )
+            # [COMMUNITY] Measures the real RAM peak of the whole model load.
+            with _PeakMemory("model load"):
+                self._model = PipelineClass.from_pretrained(
+                    str(shape_weights_dir),
+                    subfolder=_DIT_SUBFOLDER,
+                    use_safetensors=False,
+                    device=device,
+                    dtype=dtype,
+                )
             _log(f"Model loaded successfully. Memory AFTER: {_mem_info()}")
+            # [COMMUNITY] One line that answers "where is each part running and
+            # why?" - the first thing to ask for in a bug report.
+            try:
+                dm = self._model._device_mgr
+                _log(
+                    f"Strategy={dm.strategy} ({dm.strategy_reason}) | diffusion on {self._model.device} "
+                    f"| VAE on {self._model.vae_device} | VRAM={dm.vram_gb:.1f} GB"
+                )
+            except Exception:
+                pass
         except Exception as e:
             _log(f"FAILED to load model: {e}")
             traceback.print_exc()
@@ -270,6 +450,7 @@ class Hunyuan3D21Generator(BaseGenerator):
             seed = random.randint(0, 2**32 - 1)
 
         image = self._preprocess(image_bytes)
+        _log(f"Preprocess done. Memory: {_mem_info()}")
         self._check_cancelled(cancel_event)
 
         self._report(progress_cb, 12, "Generating 3D structure with Hunyuan3D 2.1 DiT...")
@@ -285,7 +466,26 @@ class Hunyuan3D21Generator(BaseGenerator):
         try:
             with torch.inference_mode():
                 generator = torch.Generator().manual_seed(seed)
-                effective_chunks = 8000 if not torch.cuda.is_available() else 2000
+                # =========================================================
+                # [COMMUNITY] Chunk size for the mesh export
+                # =========================================================
+                # "chunks" = how many grid points the decoder handles at once.
+                # Priority: 1) a "num_chunks" value from the Modly node,
+                #           2) CPU-only machine -> 8000 (the original value,
+                #              known to work on 16 GB machines),
+                #           3) a GPU is present -> None, so the pipeline's
+                #              SmartDeviceManager picks it from the strategy
+                #              (8000 / 4000 on GPU, a RAM table on CPU).
+                # The old code always forced 2000 whenever CUDA existed, which
+                # was far too small for a CPU export.
+                # =========================================================
+                _nc = params.get("num_chunks")
+                if _nc not in (None, "", 0, "0"):
+                    effective_chunks = int(_nc)
+                else:
+                    # CPU-only keeps the original value (8000); with a GPU the pipeline decides.
+                    effective_chunks = 8000 if not torch.cuda.is_available() else None
+                _log(f"Calling pipeline: steps={num_steps}, octree={octree_res}, chunks={effective_chunks}. Memory: {_mem_info()}")
                 outputs = self._model(
                     image=image,
                     num_inference_steps=num_steps,
@@ -331,6 +531,12 @@ class Hunyuan3D21Generator(BaseGenerator):
         saved_path = list(sys.path)
         sys.path = [p for p in sys.path if not p.rstrip("\\/").endswith("_hy3dgen")]
 
+        # [COMMUNITY] BaseException on purpose - DO NOT change it to Exception.
+        # rembg can raise SystemExit (which is NOT an Exception) when
+        # onnxruntime is missing.  Catching only Exception would let it kill
+        # the whole extension process with "exit code 1" and no traceback;
+        # catching BaseException lets us install onnxruntime or fall back to
+        # the plain-PIL background removal instead.
         try:
             import rembg
             try:
