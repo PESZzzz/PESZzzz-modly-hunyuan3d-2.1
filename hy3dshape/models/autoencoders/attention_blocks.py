@@ -34,7 +34,15 @@ from torch import Tensor
 from .attention_processors import CrossAttentionProcessor
 from ...utils import logger
 
-scaled_dot_product_attention = nn.functional.scaled_dot_product_attention
+# [COMMUNITY] Every attention call goes through safe_sdpa(): same result as the
+# normal SDPA, but if the GPU kernel PyTorch picks does not work on this exact
+# GPU (common on some AMD cards under Windows) it retries with another backend
+# instead of crashing.  See hy3dshape/safe_attention.py.  If that file can not
+# be imported, the plain PyTorch function is used exactly as before.
+try:
+    from ...safe_attention import safe_sdpa as scaled_dot_product_attention
+except ImportError:
+    scaled_dot_product_attention = nn.functional.scaled_dot_product_attention
 
 if os.environ.get('USE_SAGEATTN', '0') == '1':
     try:
