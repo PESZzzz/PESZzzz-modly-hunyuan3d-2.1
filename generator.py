@@ -312,6 +312,19 @@ class Hunyuan3D21Generator(BaseGenerator):
         _log(f"_weights_dir={self._weights_dir}")
         _log(f"Memory BEFORE load: {_mem_info()}")
 
+        # [COMMUNITY] Hardware report in every log (no GPU kernels are run).  It
+        # answers "which GPU architecture / PyTorch build is this?", the first
+        # thing a bug report needs.  HY3D_PROBE=1 also runs the GPU self-test
+        # (tiny kernels, one by one; each line is printed BEFORE its test, so a
+        # crash points at the culprit) and writes hy3d_probe_report.txt.
+        try:
+            import hw_probe
+            hw_probe.log_environment(_log)
+            if os.environ.get("HY3D_PROBE") == "1":
+                hw_probe.run_selftest(_log, out_path=hw_probe.default_report_path())
+        except Exception as e:  # diagnostics must never stop the load
+            _log(f"hw_probe failed (ignored): {type(e).__name__}: {e}")
+
         # Ensure extension dir is in path so hy3dshape can be imported
         if str(_EXTENSION_DIR) not in sys.path:
             sys.path.insert(0, str(_EXTENSION_DIR))
@@ -497,6 +510,12 @@ class Hunyuan3D21Generator(BaseGenerator):
                 )
             mesh = outputs[0] if isinstance(outputs, list) else outputs
             _log(f"Inference done. Mesh type: {type(mesh).__name__}")
+            # [COMMUNITY] Which attention backend ended up being used (see safe_attention.py).
+            try:
+                from hy3dshape.safe_attention import get_sdpa_status
+                _log(get_sdpa_status())
+            except Exception:
+                pass
         finally:
             stop_evt.set()
 
